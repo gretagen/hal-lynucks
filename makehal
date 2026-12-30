@@ -1,0 +1,672 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+# makehal, kernel-hal: build a Lynucks kernel from source and repackage it
+# as Haliade constructs (lynucks-hal + lynucks-hal-headers) instead of
+# installing anything on the running system. zeta -Provide does the install;
+# the construct's post-transaction hook runs chronos rewrite-limine.
+
+BUILD_DIR="${BUILD_DIR:-/usr/src}"
+JOBS="${JOBS:-$(nproc)}"
+DRY_RUN=false
+LOG_FILE="/var/log/kernel_generation.log"
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+KHALCONF="$SCRIPT_DIR/khalconf"
+PKG_ROOT="$SCRIPT_DIR/packages"
+
+RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'
+CYAN='\033[0;36m'; BOLD='\033[1m'; RESET='\033[0m'
+
+info()    { echo -e "${CYAN}[INFO]${RESET}  $*" | tee -a "$LOG_FILE"; }
+success() { echo -e "${GREEN}[OK]${RESET}    $*" | tee -a "$LOG_FILE"; }
+warn()    { echo -e "${YELLOW}[WARN]${RESET}  $*" | tee -a "$LOG_FILE"; }
+error()   { echo -e "${RED}[ERROR]${RESET} $*" | tee -a "$LOG_FILE"; exit 1; }
+step()    { echo -e "\n${BOLD}══ $* ${RESET}" | tee -a "$LOG_FILE"; }
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --dry-run) DRY_RUN=true; shift ;;
+    --jobs=*) JOBS="${1#*=}"; shift ;;
+    --jobs)
+      [[ -n "${2:-}" ]] || error "--jobs requires a value."
+      JOBS="$2"; shift 2
+      ;;
+    -h|--help)
+      echo "makehal | kernel-hal builder for the Haliade system"
+      echo
+      echo "Builds a Lynucks kernel from source and packages it as the"
+      echo "lynucks-hal and lynucks-hal-headers constructs. Nothing is"
+      echo "installed until you zeta -Provide the result."
+      echo
+      echo "Usage: makehal [--dry-run] [--jobs N]"
+      echo
+      echo "Config source (default khalconf, saved back after every build):"
+      echo "  1) khalconf   2) menuconfig   3) manual (\$EDITOR .config)"
+      exit 0
+      ;;
+    *) error "Unknown option: $1" ;;
+  esac
+done
+
+if [ "$EUID" -ne 0 ]; then
+    echo "Building a kernel requires superuser privileges."
+    exit 1
+fi
+
+mkdir -p "$(dirname "$LOG_FILE")"
+echo "=== Kernel generation started $(date) ===" >> "$LOG_FILE"
+
+info "makehal: Lynucks in, constructs out."
+
+
+step "Fetching latest kernel versions"
+
+RAW=$(curl -fsSL "https://www.kernel.org/releases.json") \
+  || error "Could not fetch kernel versions from kernel.org."
+
+# kernel.org pretty-prints releases.json, so the indentation of each line says
+# which object it belongs to. That matters: several values are unquoted JSON
+# scalars (null), which a naive quote-split parser mis-reads as the *next* key.
+PARSED=$(printf '%s\n' "$RAW" | awk '
+  /^        \{/          { moniker=""; version=""; source=""; pgp=""; next }
+  /^        \},?[ \t]*$/ { if (version != "") print moniker "\t" version "\t" source "\t" pgp; next }
+  {
+    line = $0
+    if (line ~ /^            "moniker": *"/) { sub(/^ *"moniker": *"/, "", line); sub(/",? *$/, "", line); moniker = line; next }
+    if (line ~ /^            "version": *"/) { sub(/^ *"version": *"/, "", line); sub(/",? *$/, "", line); version = line; next }
+    if (line ~ /^            "source":/)    { sub(/^ *"source": */, "", line); sub(/,? *$/, "", line); gsub(/"/, "", line); source = line; next }
+    if (line ~ /^            "pgp":/)       { sub(/^ *"pgp": */, "", line); sub(/,? *$/, "", line); gsub(/"/, "", line); pgp = line; next }
+  }
+')
+
+declare -a MONIKERS=()
+declare -a VERSIONS=()
+declare -a SOURCES=()
+declare -a PGPS=()
+while IFS=$'\t' read -r moniker version source pgp; do
+  # linux-next carries no prepared source tarball, so it is not offered.
+  if [[ "$source" == "null" || -z "$source" ]]; then
+    continue
+  fi
+  MONIKERS+=("$moniker")
+  VERSIONS+=("$version")
+  SOURCES+=("$source")
+  PGPS+=("$pgp")
+done <<< "$PARSED"
+
+[[ ${#VERSIONS[@]} -eq 0 ]] && error "Failed to parse kernel versions from kernel.org."
+
+CURRENT=$(uname -r)
+echo "System running on kernel $CURRENT"
+
+echo ""
+echo -e "${BOLD}Available kernel versions:${RESET}"
+echo ""
+
+i=1
+for idx in "${!VERSIONS[@]}"; do
+  printf "  ${CYAN}%d)${RESET} %-12s (%s)\n" "$i" "${VERSIONS[$idx]}" "${MONIKERS[$idx]}"
+  i=$((i+1))
+done
+
+echo ""
+read -rp "Select version to build [1]: " choice
+choice=${choice:-1}
+
+if [[ ! "$choice" =~ ^[0-9]+$ ]] || (( choice < 1 || choice > ${#VERSIONS[@]} )); then
+  error "Invalid selection: $choice"
+fi
+
+# The menu is 1-based; the arrays are 0-based.
+IDX=$(( choice - 1 ))
+
+echo ""
+info "Will build: ${VERSIONS[$IDX]}"
+warn "This only produces constructs. The running system changes when you -Provide them."
+read -rp "Proceed? [y/N]: " confirm
+
+
+case "$confirm" in
+  y|Y|yes|YES) ;;
+  *) echo "Cancelled."; exit 0 ;;
+esac
+
+$DRY_RUN && { info "--dry-run: exiting without making changes."; exit 0; }
+
+LATEST="${VERSIONS[$IDX]}"
+DOWNLOAD_URL="${SOURCES[$IDX]}"
+PGP_URL="${PGPS[$IDX]}"
+
+# Artifact names come from the URLs: mainline ships as a .tar.gz from
+# git.kernel.org, stable/longterm as a .tar.xz from cdn.kernel.org.
+TARBALL="${DOWNLOAD_URL##*/}"
+SIGNED=false
+SIGNATURE=""
+if [[ "$PGP_URL" != "null" && -n "$PGP_URL" ]]; then
+  SIGNATURE="${PGP_URL##*/}"
+  SIGNED=true
+fi
+
+# Kernel tarballs unpack into a "linux-<version>" directory.
+SRC_NAME="linux-$LATEST"
+SRC_DIR="$BUILD_DIR/$SRC_NAME"
+
+# Prints the top-level directory of an archive, e.g. "linux-6.18.54", and
+# fails if the archive is not a readable, complete tarball. The whole listing
+# is drained on purpose: that is what makes a truncated download fail here
+# instead of half way through extraction.
+archive_probe() {
+  local first
+  first=$(tar -tf "$1" 2>/dev/null | {
+    IFS= read -r line
+    cat >/dev/null
+    printf '%s' "$line"
+  }) || return 1
+  printf '%s' "${first%%/*}"
+}
+
+# A cached tarball is only reusable if it is intact and really unpacks into
+# the expected source directory. Anything else (truncated, HTML error page,
+# leftover from a different version) is thrown away and fetched again.
+tarball_matches() {
+  local top
+  top=$(archive_probe "$1") || return 1
+  [[ -n "$top" && "$top" == "$2" ]]
+}
+
+cd "$BUILD_DIR" || error "Cannot enter $BUILD_DIR."
+
+if tarball_matches "$TARBALL" "$SRC_NAME"; then
+  info "Tarball already present and valid, skipping download."
+else
+  if [[ -e "$TARBALL" ]]; then
+    warn "Cached $TARBALL is not a usable $SRC_NAME archive, removing it."
+    rm -f "$TARBALL"
+  fi
+  info "Downloading from $DOWNLOAD_URL"
+  curl -L --progress-bar -o "$TARBALL" "$DOWNLOAD_URL" \
+    || { rm -f "$TARBALL"; error "Download failed."; }
+  tarball_matches "$TARBALL" "$SRC_NAME" \
+    || { rm -f "$TARBALL"; error "Downloaded file is not a valid $SRC_NAME tarball."; }
+fi
+
+# GPG signature verification
+if $SIGNED; then
+  info "Downloading GPG signature..."
+  curl -L -fsS -o "$SIGNATURE" "$PGP_URL" \
+    || { rm -f "$SIGNATURE"; error "Could not download signature."; }
+
+  # Work out which key signed the tarball and fetch it when we are missing it.
+  # kernel.org no longer serves a keys page, so this goes via a keyserver.
+  KEYID=$(gpg --list-packets "$SIGNATURE" 2>/dev/null | awk '/keyid/ {print $NF; exit}') || true
+  if [[ -n "$KEYID" ]] && ! gpg --list-keys "$KEYID" >/dev/null 2>&1; then
+    info "Importing signing key $KEYID from keyserver..."
+    curl -fsSL "https://keyserver.ubuntu.com/pks/lookup?op=get&search=0x$KEYID" \
+      | gpg --import 2>&1 | tee -a "$LOG_FILE" \
+      || warn "Could not import signing key: verification will probably fail."
+  fi
+
+  info "Verifying GPG signature..."
+  if gpg --verify "$SIGNATURE" "$TARBALL" 2>&1 | tee -a "$LOG_FILE"; then
+    success "Signature OK."
+  else
+    warn "GPG verification failed: continuing anyway. See $LOG_FILE for details."
+  fi
+else
+  info "No detached signature published for $LATEST, skipping verification."
+fi
+
+step "Extracting $SRC_DIR"
+
+if [[ -d "$SRC_DIR" ]]; then
+  info "Source directory already exists, skipping extraction."
+else
+  info "Extracting (this may take a minute)..."
+  tar -xf "$TARBALL" -C "$BUILD_DIR" || error "Extraction failed."
+  [[ -d "$SRC_DIR" ]] \
+    || error "Archive did not produce $SRC_DIR (top level: $(archive_probe "$TARBALL"))."
+fi
+success "Source ready at $SRC_DIR"
+
+cd "$SRC_DIR" || error "Cannot enter $SRC_DIR."
+
+# Lynucks branding: uname -s and the boot banner become Lynucks instead of
+# Linux. Both are plain string defines outside Kconfig, so they are patched
+# in the source. The grep guards keep a reused source tree idempotent.
+if ! grep -q '#define UTS_SYSNAME "Lynucks"' include/linux/uts.h; then
+  sed -i 's/#define UTS_SYSNAME "Linux"/#define UTS_SYSNAME "Lynucks"/' include/linux/uts.h \
+    || error "Could not patch UTS_SYSNAME in include/linux/uts.h."
+  info "Patched UTS_SYSNAME -> Lynucks (uname -s)."
+fi
+if ! grep -q '"Lynucks version "' init/version-timestamp.c; then
+  sed -i 's/"Linux version "/"Lynucks version "/' init/version-timestamp.c \
+    || error "Could not patch linux_banner in init/version-timestamp.c."
+  info "Patched linux_banner -> Lynucks version (boot/dmesg banner)."
+fi
+
+step "Configure kernel"
+
+# Base config: khalconf when it has content, else the running kernel's
+# config, else defconfig. Whatever loads here is what choice 1 keeps.
+BASE_SOURCE="none"
+if [[ -s "$KHALCONF" ]]; then
+  info "Basing config on khalconf: $KHALCONF"
+  cp "$KHALCONF" .config
+  make olddefconfig
+  BASE_SOURCE="khalconf"
+else
+  RUNNING_CONFIG="/boot/config-${CURRENT}"
+  # Inside a chroot of the target rootfs, uname -r (and thus $CURRENT) reports
+  # the *host* kernel, whose config is not in the tree: fall back to the
+  # newest config present so the target's own configuration is preserved
+  # instead of silently starting over from defconfig.
+  if [[ ! -f "$RUNNING_CONFIG" ]]; then
+    RUNNING_CONFIG=$(ls -t /boot/config-* 2>/dev/null | head -1 || true)
+  fi
+  if [[ -n "$RUNNING_CONFIG" && -f "$RUNNING_CONFIG" ]]; then
+    info "khalconf empty or missing: basing config on running kernel: $RUNNING_CONFIG"
+    cp "$RUNNING_CONFIG" .config
+    make olddefconfig
+    BASE_SOURCE="running"
+  else
+    info "khalconf empty or missing, no running config: using defconfig as base."
+    make defconfig
+    BASE_SOURCE="defconfig"
+  fi
+fi
+
+echo ""
+echo -e "${BOLD}Kernel configuration:${RESET}"
+echo "  1) khalconf (default): keep the config loaded above ($BASE_SOURCE)"
+echo "  2) menuconfig: interactive ncurses menu"
+echo "  3) manual: edit .config with \$EDITOR"
+echo ""
+read -rp "Choice [1/2/3]: " config_choice
+config_choice=${config_choice:-1}
+
+case "$config_choice" in
+  1)
+    info "Keeping config as loaded from $BASE_SOURCE."
+    ;;
+  2)
+    make menuconfig
+    ;;
+  3)
+    "${EDITOR:-vi}" .config
+    ;;
+  *)
+    error "Invalid configuration choice: $config_choice"
+    ;;
+esac
+
+# Apply Haliade system defaults: disable signing, set localversion
+scripts/config --disable MODULE_SIG_ALL 2>/dev/null || true
+scripts/config --disable SYSTEM_TRUSTED_KEYS 2>/dev/null || true
+scripts/config --set-str SYSTEM_TRUSTED_KEYS "" 2>/dev/null || true
+scripts/config --disable SYSTEM_REVOCATION_KEYS 2>/dev/null || true
+scripts/config --set-str SYSTEM_REVOCATION_KEYS "" 2>/dev/null || true
+scripts/config --set-str CONFIG_LOCALVERSION "-hal" 2>/dev/null || true
+# Ensure critical filesystems are built-in
+scripts/config --enable CONFIG_BTRFS_FS 2>/dev/null || true
+scripts/config --enable CONFIG_OVERLAY_FS 2>/dev/null || true
+# GPU display drivers built-in so every TTY renders on every connected
+# display from the earliest boot stage (matches amdgpu/i915 above)
+scripts/config --enable CONFIG_DRM_NOUVEAU 2>/dev/null || true
+
+# ThinkPad and Lenovo platform support: ACPI hotkeys, video output keys,
+# firmware hotkey poll, LMI, IdeaPad laptop extras and WMI hotkey utils.
+# Debug and niche devices (THINKPAD_ACPI_DEBUG*, UNSAFE_LEDS, YOGABOOK,
+# YT2_1380) stay off on purpose.
+for _lvsym in THINKPAD_ACPI THINKPAD_ACPI_VIDEO THINKPAD_ACPI_HOTKEY_POLL \
+              THINKPAD_LMI IDEAPAD_LAPTOP LENOVO_WMI_HOTKEY_UTILITIES; do
+  scripts/config --enable "$_lvsym" 2>/dev/null || true
+done
+
+# Complete audio + microphone support (persistent defaults)
+# Critical audio/mic drivers are built-in (=y); the long tail is modules (=m).
+# --keep-case matters: scripts/config upper-cases symbol names by default and
+# sound has mixed-case symbols (e.g. SND_SOC_AMD_ACP3x).
+AUDIO_CRITICAL=(
+  SND_OSSEMUL SND_MIXER_OSS SND_PCM_OSS SND_CTL_INPUT_VALIDATION SND_UTIMER SND_SEQ_UMP
+  SND_PCSP SND_DUMMY SND_ALOOP SND_VIRMIDI SND_PCMTEST
+  SND_HDA_RECONFIG SND_HDA_INPUT_BEEP SND_HDA_PATCH_LOADER SND_HDA_CTL_DEV_ID
+  SND_HDA_ACPI SND_HDA_INTEL_HDMI_SILENT_STREAM
+  SND_HDA_CODEC_ANALOG SND_HDA_CODEC_SIGMATEL SND_HDA_CODEC_VIA SND_HDA_CODEC_CONEXANT
+  SND_HDA_CODEC_SENARYTECH SND_HDA_CODEC_CA0110 SND_HDA_CODEC_CA0132 SND_HDA_CODEC_CMEDIA
+  SND_HDA_CODEC_CM9825 SND_HDA_CODEC_SI3054 SND_HDA_CODEC_CIRRUS
+  SND_HDA_SCODEC_CS35L41_I2C SND_HDA_SCODEC_CS35L56_I2C SND_HDA_SCODEC_TAS2781_I2C
+  SND_HDA_SCODEC_AW88399 SND_HDA_SCODEC_AW88399_I2C
+  SND_USB_AUDIO
+  SOUNDWIRE SND_SOC_SOF_ACPI SND_SOC_DMIC SND_SOC_AC97_CODEC SND_SOC_HDA SND_SOC_BT_SCO
+  SND_SOC_INTEL_SKL_HDA_DSP_GENERIC_MACH SND_SOC_INTEL_AVS SND_SOC_INTEL_CATPT
+  SND_SST_ATOM_HIFI2_PLATFORM_PCI
+  SND_SOC_AMD_ACP_COMMON SND_SOC_AMD_ACP3x SND_SOC_AMD_ACP5x SND_SOC_AMD_ACP6x
+  SND_SOC_AMD_RENOIR SND_SOC_AMD_RPL_ACP6x SND_SOC_AMD_PS SND_SOC_SOF_AMD_TOPLEVEL
+  SND_SOC_SIMPLE_CARD SND_VIRTIO
+  # Legacy Intel platform machine drivers the tail pass never sees: hidden
+  # symbols do not appear as "# CONFIG_x is not set" for it to scrape.
+  SND_SOC_INTEL_HASWELL SND_SOC_INTEL_HASWELL_MACH SND_SOC_INTEL_KEEMBAY
+  SND_SOC_INTEL_BDW_RT5650_MACH SND_SOC_INTEL_BDW_RT5677_MACH SND_SOC_INTEL_BROADWELL_MACH
+  SND_SOC_INTEL_BYT_CHT_CX2072X_MACH SND_SOC_INTEL_BYT_CHT_DA7213_MACH
+  SND_SOC_INTEL_BYT_CHT_ES8316_MACH SND_SOC_INTEL_BYT_CHT_NOCODEC_MACH
+  SND_SOC_INTEL_BYTCR_RT5640_MACH SND_SOC_INTEL_BYTCR_RT5651_MACH
+  SND_SOC_INTEL_BYTCR_WM5102_MACH SND_SOC_INTEL_CHT_BSW_MAX98090_TI_MACH
+  SND_SOC_INTEL_CHT_BSW_NAU8824_MACH SND_SOC_INTEL_CHT_BSW_RT5645_MACH
+  SND_SOC_INTEL_CHT_BSW_RT5672_MACH SND_SOC_INTEL_CHT_RT5677_MACH
+)
+for _audiosym in "${AUDIO_CRITICAL[@]}"; do
+  scripts/config --keep-case --enable "$_audiosym" 2>/dev/null || true
+done
+
+# Long tail: every other disabled audio symbol becomes a module, except the
+# non-x86 embedded platforms and SND_DEBUG (see AUDIO_EXCLUDE).
+AUDIO_EXCLUDE="^(SND_DEBUG|SND_SOC_FSL_|SND_SOC_IMX_|SND_SOC_XILINX_|SND_SOC_XTFPGA_|SND_SOC_MTK_|SND_SOC_MT6351|SND_SOC_MT6357|SND_SOC_MT6358|SND_SOC_MT6660|SND_SOC_MSM8916|SND_SOC_LPASS_|SND_BCM63XX|SND_SOC_ADI_AXI_|SND_SOC_STI|SND_SOC_CHV3|SND_I2S_HI6210|SND_DESIGNWARE_I2S|SND_SOC_TSCS42XX|SND_SOC_TSCS454)"
+for _audiosym in "${AUDIO_CRITICAL[@]}"; do
+  AUDIO_EXCLUDE="$AUDIO_EXCLUDE|^${_audiosym}$"
+done
+mapfile -t AUDIO_TAIL < <(grep -E "^# CONFIG_(SND|SOUND)[A-Z0-9_]* is not set" .config 2>/dev/null \
+  | sed -E "s/^# CONFIG_([A-Z0-9_]+) is not set/\1/" \
+  | grep -vE "$AUDIO_EXCLUDE" || true)
+for _audiosym in "${AUDIO_TAIL[@]}"; do
+  scripts/config --keep-case --module "$_audiosym" 2>/dev/null || true
+done
+
+# Buses that unlock more codecs (SPI + FireWire pro-audio) and the Intel
+# LPSS MFD plus regmap-SPI needed by SPI-attached and LPSS machine drivers.
+scripts/config --keep-case --enable SPI 2>/dev/null || true
+scripts/config --keep-case --enable SPI_MASTER 2>/dev/null || true
+scripts/config --keep-case --enable REGMAP_SPI 2>/dev/null || true
+scripts/config --keep-case --enable MFD_INTEL_LPSS 2>/dev/null || true
+scripts/config --keep-case --enable FIREWIRE 2>/dev/null || true
+scripts/config --keep-case --enable FIREWIRE_OHCI 2>/dev/null || true
+for _audiosym in SND_FIREWIRE SND_FIREWIRE_LIB SND_DICE SND_FIREWORKS SND_BEBOB SND_OXFW \
+                 SND_ISIGHT SND_SCS1X SND_FIREWIRE_DIGI00X SND_FIREWIRE_TASCAM SND_FIREWIRE_MOTU; do
+  scripts/config --keep-case --module "$_audiosym" 2>/dev/null || true
+done
+
+# scripts/config edits .config directly, so re-run the config machinery to
+# resolve anything it added or invalidated.
+make olddefconfig 2>&1 | tee -a "$LOG_FILE" >/dev/null \
+  || error "Kernel configuration refresh failed."
+
+# Audio convergence pass: enable anything still off - bool selectors and
+# hidden children that the pass above + olddefconfig revealed (SoundWire
+# codecs, SOF/ACPI machine drivers, AMD/LPSS boards, ...). Iterate until the
+# number of disabled audio symbols stops changing; each pass is idempotent.
+AUDIO_EXCLUDE_B="^(SND_DEBUG|SND_SOC_FSL_|SND_SOC_IMX_|SND_SOC_XILINX_|SND_SOC_XTFPGA_|SND_SOC_MTK_|SND_SOC_MT6351|SND_SOC_MT6357|SND_SOC_MT6358|SND_SOC_MT6660|SND_SOC_MSM8916|SND_SOC_LPASS_|SND_BCM63XX|SND_SOC_ADI_AXI_|SND_SOC_STI|SND_SOC_CHV3|SND_I2S_HI6210|SND_DESIGNWARE_I2S|SND_SOC_TSCS42XX|SND_SOC_TSCS454)"
+haliade_audio_remain() {
+  local _audiosym
+  while IFS= read -r _audiosym; do
+    scripts/config --keep-case --enable "$_audiosym" 2>/dev/null || true
+  done < <(grep -E "^# CONFIG_(SND|SOUND)[A-Z0-9_]* is not set" .config 2>/dev/null \
+    | sed -E "s/^# CONFIG_([A-Z0-9_]+) is not set/\1/" \
+    | grep -vE "$AUDIO_EXCLUDE_B" || true)
+}
+for _audioiter in 1 2 3 4 5 6 7 8; do
+  _audiobefore=$(grep -cE "^# CONFIG_(SND|SOUND)[A-Z0-9_]* is not set" .config 2>/dev/null || echo 0)
+  haliade_audio_remain
+  make olddefconfig 2>&1 | tee -a "$LOG_FILE" >/dev/null || true
+  _audioafter=$(grep -cE "^# CONFIG_(SND|SOUND)[A-Z0-9_]* is not set" .config 2>/dev/null || echo 0)
+  [[ "$_audiobefore" == "$_audioafter" ]] && break
+done
+
+success "Kernel configured."
+
+# Round-trip: whatever khalconf + menuconfig/manual + defaults produced is
+# the new canonical config, so the next build starts from this exact state.
+step "Saving config to khalconf"
+cp .config "$KHALCONF" || error "Could not write .config to $KHALCONF"
+success "khalconf updated ($(wc -l < "$KHALCONF") lines)"
+
+# Pick up the final version string
+NEW_VERSION=$(make -s kernelrelease 2>/dev/null)
+info "New kernel version: $NEW_VERSION"
+
+# Package version drops the -hal localversion, matching how linux-bin
+# carries "7.1.10" while its payload files say 7.1.10-gen.
+PKGVER="${NEW_VERSION%-hal}"
+if [[ "$PKGVER" == "$NEW_VERSION" ]]; then
+  warn "kernelrelease $NEW_VERSION does not end in -hal; using it as package version as-is."
+fi
+
+step "Compiling kernel (using $JOBS jobs)"
+START_TIME=$SECONDS
+
+make -j"$JOBS" 2>&1 | tee -a "$LOG_FILE" || error "Compilation failed. Check $LOG_FILE"
+
+ELAPSED=$(( SECONDS - START_TIME ))
+success "Compiled in $(( ELAPSED / 60 ))m $(( ELAPSED % 60 ))s"
+
+# Staging: build trees land here, not on the running system. Under BUILD_DIR
+# on purpose, /tmp is usually a tmpfs and these trees are gigabytes.
+STAGE="$(mktemp -d "$BUILD_DIR/lynucks-stage-XXXXXX")"
+STAGE_HEADERS="$(mktemp -d "$BUILD_DIR/lynucks-headers-XXXXXX")"
+cleanup_stages() {
+  rm -rf "$STAGE" "$STAGE_HEADERS" 2>/dev/null || true
+}
+trap cleanup_stages EXIT
+
+step "Staging modules"
+make modules_install INSTALL_MOD_PATH="$STAGE" 2>&1 | tee -a "$LOG_FILE" \
+  || error "Module staging failed."
+
+if [[ ! -d "$STAGE/lib/modules/$NEW_VERSION" ]]; then
+  error "Staging did not produce lib/modules/$NEW_VERSION"
+fi
+
+# modules_install points build at the temporary source tree, which is about
+# to be deleted. Repoint it at the headers construct's tree with a relative
+# symlink so the pair resolves once lynucks-hal-headers is provided
+# (same layout linux-bin uses).
+ln -sfn "../../../usr/src/linux-headers-$NEW_VERSION" \
+  "$STAGE/lib/modules/$NEW_VERSION/build"
+
+step "Staging kernel image to boot/"
+mkdir -p "$STAGE/boot"
+cp -v arch/x86/boot/bzImage "$STAGE/boot/vmlinuz-$NEW_VERSION" \
+  || error "Failed to stage kernel image"
+cp -v System.map "$STAGE/boot/System.map-$NEW_VERSION" 2>/dev/null || true
+cp -v .config "$STAGE/boot/config-$NEW_VERSION" 2>/dev/null || true
+
+step "Staging initramfs"
+INITRAMFS_DEST="$STAGE/boot/initramfs-${NEW_VERSION}.img"
+
+# Generators that take an explicit output path validate it before doing any
+# work, and mkinitcpio's check only tests -w on the target file when that file
+# already exists; it never falls back to the parent directory. Generate under
+# a name that does not exist yet, then move it into place atomically.
+INITRAMFS_TMP="$STAGE/boot/.initramfs-${NEW_VERSION}.tmp.img"
+rm -f "$INITRAMFS_TMP"
+
+# Only generators that accept an explicit output path qualify: the construct
+# must contain the initramfs, so update-initramfs/kernel-install (which own
+# their own live /boot names) and "copy the current one" are not options.
+INITRAMFS_MADE=false
+if command -v mkinitcpio &>/dev/null; then
+  # -r points mkinitcpio at the staging tree: the new kernel's modules live
+  # there, not under the live /lib/modules this build never touches.
+  mkinitcpio -r "$STAGE" -k "$NEW_VERSION" -g "$INITRAMFS_TMP" \
+    && INITRAMFS_MADE=true
+elif command -v dracut &>/dev/null; then
+  dracut --force "$INITRAMFS_TMP" "$NEW_VERSION" \
+    && INITRAMFS_MADE=true
+elif [[ -d /tmp/initramfs_extract ]]; then
+  info "Rebuilding initramfs from /tmp/initramfs_extract..."
+  ( cd /tmp/initramfs_extract && find . | cpio -o -H newc | gzip ) > "$INITRAMFS_TMP" \
+    && INITRAMFS_MADE=true
+fi
+
+if $INITRAMFS_MADE && [[ -e "$INITRAMFS_TMP" ]]; then
+  mv -f "$INITRAMFS_TMP" "$INITRAMFS_DEST" \
+    || error "Could not install $INITRAMFS_DEST"
+else
+  rm -f "$INITRAMFS_TMP"
+  error "No initramfs produced for $NEW_VERSION. The construct must contain one: install mkinitcpio (or dracut) and retry."
+fi
+
+[[ -s "$INITRAMFS_DEST" ]] \
+  || error "$INITRAMFS_DEST is empty: no usable initramfs was produced."
+success "Initramfs staged at $INITRAMFS_DEST"
+
+step "Staging construct hook"
+HOOKS_DIR="$STAGE/usr/share/zeta/hooks"
+mkdir -p "$HOOKS_DIR"
+# Post-transaction hook: runs after zeta commits the payload, so /boot
+# already holds the new kernel when chronos rewrites limine.conf. Manifest
+# install hooks would run too early, during staging.
+cat > "$HOOKS_DIR/lynucks-hal-boot.hook" <<'HOOK'
+return {
+  order = 40,
+  trigger = { op = "install", type = "package", target = { "lynucks-hal" } },
+  action = { when = "post", exec = "chronos rewrite-limine",
+             description = "point Limine at the freshly provided Lynucks kernel" },
+}
+HOOK
+chmod 644 "$HOOKS_DIR/lynucks-hal-boot.hook"
+success "Hook staged: usr/share/zeta/hooks/lynucks-hal-boot.hook"
+
+step "Staging headers tree"
+HEADERS_SRC="$STAGE_HEADERS/usr/src/linux-headers-$NEW_VERSION"
+mkdir -p "$HEADERS_SRC"
+
+# Fresh extract: the build tree is full of object files; the headers
+# construct only needs a prepared source tree, which keeps the payload at
+# source size instead of several GB of .o files.
+if [[ -f "$BUILD_DIR/$TARBALL" ]]; then
+  tar -xf "$BUILD_DIR/$TARBALL" -C "$HEADERS_SRC" --strip-components=1 \
+    2>&1 | tee -a "$LOG_FILE" >/dev/null \
+    || error "Could not extract $BUILD_DIR/$TARBALL for headers staging."
+  cp .config "$HEADERS_SRC/.config" \
+    || error "Could not copy .config into headers tree."
+  (cd "$HEADERS_SRC" \
+      && make olddefconfig >/dev/null 2>&1 \
+      && make modules_prepare 2>&1 | tee -a "$LOG_FILE" >/dev/null) \
+    || error "modules_prepare failed: out-of-tree modules will not build for $NEW_VERSION."
+  success "Headers staged at $HEADERS_SRC"
+else
+  error "Source tarball $BUILD_DIR/$TARBALL missing: cannot stage headers."
+fi
+
+step "Packaging constructs"
+mkdir -p "$PKG_ROOT/lynucks-hal" "$PKG_ROOT/lynucks-hal-headers"
+
+MAIN_TGZ="$PKG_ROOT/lynucks-hal/lynucks-hal-$PKGVER.tar.gz"
+HEADERS_TGZ="$PKG_ROOT/lynucks-hal-headers/lynucks-hal-headers-$PKGVER.tar.gz"
+
+tar -czf "$MAIN_TGZ" -C "$STAGE" . || error "Failed to tar main payload."
+tar -czf "$HEADERS_TGZ" -C "$STAGE_HEADERS" . || error "Failed to tar headers payload."
+
+MAIN_SHA=$(sha256sum "$MAIN_TGZ" | awk '{print $1}')
+HEADERS_SHA=$(sha256sum "$HEADERS_TGZ" | awk '{print $1}')
+
+MAIN_SIZE=$(du -h "$MAIN_TGZ" | awk '{print $1}')
+HEADERS_SIZE=$(du -h "$HEADERS_TGZ" | awk '{print $1}')
+
+# Bare filename urls: the payload sits next to package.lua, which is what
+# zeta -Test (offline only, refuses remote urls) and -LocalProvide resolve
+# against ZETA_LOCAL_PACKAGES. The publish step prints the full-url variant.
+cat > "$PKG_ROOT/lynucks-hal/package.lua" <<MANIFEST
+return {
+  name    = "lynucks-hal",
+  version = "$PKGVER",
+  summary = "Lynucks $NEW_VERSION system kernel (modules and initramfs included)",
+  url     = "lynucks-hal-$PKGVER.tar.gz",
+  sha256  = "$MAIN_SHA",
+  deps    = {  },
+  archive = { strip = 1 },
+  test    = function(p)
+    p:run("test -f " .. p.install_root .. "/boot/vmlinuz-$NEW_VERSION"
+      .. " && test -s " .. p.install_root .. "/boot/initramfs-$NEW_VERSION.img"
+      .. " && test -f " .. p.install_root .. "/boot/config-$NEW_VERSION"
+      .. " && test -d " .. p.install_root .. "/lib/modules/$NEW_VERSION/kernel"
+      .. " && test -f " .. p.install_root .. "/usr/share/zeta/hooks/lynucks-hal-boot.hook")
+  end,
+}
+MANIFEST
+
+cat > "$PKG_ROOT/lynucks-hal-headers/package.lua" <<MANIFEST
+return {
+  name    = "lynucks-hal-headers",
+  version = "$PKGVER",
+  summary = "Prepared $NEW_VERSION kernel tree for out-of-tree module builds",
+  url     = "lynucks-hal-headers-$PKGVER.tar.gz",
+  sha256  = "$HEADERS_SHA",
+  deps    = { "glibc" },
+  archive = { strip = 1 },
+  test    = function(p)
+    p:run("test -f " .. p.install_root .. "/usr/src/linux-headers-$NEW_VERSION/Makefile"
+      .. " && test -f " .. p.install_root .. "/usr/src/linux-headers-$NEW_VERSION/.config")
+  end,
+}
+MANIFEST
+
+success "Wrote package.lua for lynucks-hal and lynucks-hal-headers"
+
+# Regenerate packages/index.lua (with file_hash fingerprints) from every
+# package.lua under packages/, same as zeta-makepkg does for the index.
+if command -v zeta-makepkg &>/dev/null; then
+  zeta-makepkg --index --output "$SCRIPT_DIR" >/dev/null \
+    || warn "zeta-makepkg --index failed: packages/index.lua may be stale."
+else
+  warn "zeta-makepkg not found: packages/index.lua not regenerated."
+fi
+
+step "Cleaning up"
+cd "$BUILD_DIR" 2>/dev/null || true
+rm -rf "$SRC_DIR" 2>/dev/null || warn "Could not remove $SRC_DIR"
+rm -f "$BUILD_DIR/$TARBALL" 2>/dev/null || true
+if $SIGNED; then
+  rm -f "$BUILD_DIR/$SIGNATURE" 2>/dev/null || true
+fi
+cleanup_stages
+trap - EXIT
+
+echo ""
+echo -e "${GREEN}${BOLD}╔══════════════════════════════════════════════════════╗${RESET}"
+echo -e "${GREEN}${BOLD}║  Lynucks $NEW_VERSION packaged successfully.         ║${RESET}"
+echo -e "${GREEN}${BOLD}╠══════════════════════════════════════════════════════╣${RESET}"
+echo -e "${GREEN}${BOLD}║  Artifacts are ready: provide them with zeta.         ║${RESET}"
+echo -e "${GREEN}${BOLD}╚══════════════════════════════════════════════════════╝${RESET}"
+echo ""
+info "lynucks-hal         $MAIN_SIZE    $MAIN_TGZ"
+info "lynucks-hal-headers $HEADERS_SIZE  $HEADERS_TGZ"
+
+if [[ -f "$PKG_ROOT/index.lua" ]]; then
+  echo ""
+  info "Index rows (paste into zeta-index packages/index.lua):"
+  grep -E "lynucks-hal" "$PKG_ROOT/index.lua" || true
+fi
+
+echo ""
+read -rp "Provide both constructs now with zeta -LocalProvide? [y/N]: " do_provide
+case "$do_provide" in
+  y|Y|yes|YES)
+    ZETA_LOCAL_PACKAGES="$PKG_ROOT" zeta -LocalProvide lynucks-hal lynucks-hal-headers \
+      || error "zeta -LocalProvide failed."
+    success "Provided. The hook ran chronos rewrite-limine; reboot to boot Lynucks."
+    ;;
+  *)
+    info "Skipped. Provide later with:"
+    echo "  ZETA_LOCAL_PACKAGES=$PKG_ROOT zeta -LocalProvide lynucks-hal lynucks-hal-headers"
+    ;;
+esac
+
+echo ""
+info "Publishing notes:"
+echo "  1. Push hal-kernels so raw urls resolve for other machines."
+echo "  2. lynucks-hal package.lua url for zeta-index (raw, under 100 MB):"
+echo "       url = \"https://raw.githubusercontent.com/gretagen/hal-kernels/refs/heads/main/packages/lynucks-hal/lynucks-hal-$PKGVER.tar.gz\""
+if [[ $(stat -c%s "$HEADERS_TGZ") -gt 104857600 ]]; then
+  echo "  3. lynucks-hal-headers is $HEADERS_SIZE, over the 100 MB raw.githubusercontent cap."
+  echo "     Upload it as a GitHub Release asset and point url there:"
+  echo "       url = \"https://github.com/gretagen/hal-kernels/releases/download/lynucks-hal-$PKGVER/lynucks-hal-headers-$PKGVER.tar.gz\""
+else
+  echo "  3. lynucks-hal-headers package.lua url for zeta-index:"
+  echo "       url = \"https://raw.githubusercontent.com/gretagen/hal-kernels/refs/heads/main/packages/lynucks-hal-headers/lynucks-hal-headers-$PKGVER.tar.gz\""
+fi
+echo "  4. Companion zeta-index PR: add both manifests + index rows, swap"
+echo "     genkernel out of base and haliade-utils for lynucks-hal."
+echo ""
+info "logs have been saved to $LOG_FILE"
