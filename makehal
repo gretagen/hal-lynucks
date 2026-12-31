@@ -653,18 +653,27 @@ case "$do_provide" in
     ;;
 esac
 
+# Repo name from origin, so a rename (hal-kernels -> hal-lynucks) does not
+# stale the printed urls. Fallback covers running from a tarball, no .git.
+REPO_NAME="hal-lynucks"
+if git -C "$SCRIPT_DIR" remote get-url origin >/dev/null 2>&1; then
+  _remote=$(git -C "$SCRIPT_DIR" remote get-url origin)
+  _remote="${_remote%.git}"
+  REPO_NAME="${_remote##*/}"
+fi
+
 echo ""
 info "Publishing notes:"
-echo "  1. Push hal-kernels so raw urls resolve for other machines."
+echo "  1. Push $REPO_NAME so raw urls resolve for other machines."
 echo "  2. lynucks-hal package.lua url for zeta-index (raw, under 100 MB):"
-echo "       url = \"https://raw.githubusercontent.com/gretagen/hal-kernels/refs/heads/main/packages/lynucks-hal/lynucks-hal-$PKGVER.tar.gz\""
+echo "       url = \"https://raw.githubusercontent.com/gretagen/$REPO_NAME/refs/heads/main/packages/lynucks-hal/lynucks-hal-$PKGVER.tar.gz\""
 if [[ $(stat -c%s "$HEADERS_TGZ") -gt 104857600 ]]; then
   echo "  3. lynucks-hal-headers is $HEADERS_SIZE, over the 100 MB raw.githubusercontent cap."
   echo "     Upload it as a GitHub Release asset and point url there:"
-  echo "       url = \"https://github.com/gretagen/hal-kernels/releases/download/lynucks-hal-$PKGVER/lynucks-hal-headers-$PKGVER.tar.gz\""
+  echo "       url = \"https://github.com/gretagen/$REPO_NAME/releases/download/lynucks-hal-$PKGVER/lynucks-hal-headers-$PKGVER.tar.gz\""
 else
   echo "  3. lynucks-hal-headers package.lua url for zeta-index:"
-  echo "       url = \"https://raw.githubusercontent.com/gretagen/hal-kernels/refs/heads/main/packages/lynucks-hal-headers/lynucks-hal-headers-$PKGVER.tar.gz\""
+  echo "       url = \"https://raw.githubusercontent.com/gretagen/$REPO_NAME/refs/heads/main/packages/lynucks-hal-headers/lynucks-hal-headers-$PKGVER.tar.gz\""
 fi
 echo "  4. Companion zeta-index PR: add both manifests + index rows, swap"
 echo "     genkernel out of base and haliade-utils for lynucks-hal."
