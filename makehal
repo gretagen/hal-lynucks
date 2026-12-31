@@ -324,6 +324,11 @@ for _lvsym in THINKPAD_ACPI THINKPAD_ACPI_VIDEO THINKPAD_ACPI_HOTKEY_POLL \
   scripts/config --enable "$_lvsym" 2>/dev/null || true
 done
 
+# Intel LPSS: the Haswell/Broadwell/Baytrail/Cherry Trail ASoC machine
+# drivers below all depend on X86_INTEL_LPSS, so without it olddefconfig
+# drops every one of them as unmet-deps no matter what AUDIO_CRITICAL asks.
+scripts/config --enable X86_INTEL_LPSS 2>/dev/null || true
+
 # Complete audio + microphone support (persistent defaults)
 # Critical audio/mic drivers are built-in (=y); the long tail is modules (=m).
 # --keep-case matters: scripts/config upper-cases symbol names by default and
@@ -420,16 +425,19 @@ step "Saving config to khalconf"
 cp .config "$KHALCONF" || error "Could not write .config to $KHALCONF"
 success "khalconf updated ($(wc -l < "$KHALCONF") lines)"
 
-# Pick up the final version string
+# Pick up the final version string. setlocalversion reads CONFIG_LOCALVERSION
+# from include/config/auto.conf, which can lag .config after scripts/config
+# edits (the phony kernelrelease target has no auto.conf prerequisite), so
+# force a sync first or the previous localversion leaks through.
+make olddefconfig >/dev/null 2>&1 || error "Config sync failed before reading kernelrelease."
 NEW_VERSION=$(make -s kernelrelease 2>/dev/null)
+[[ "$NEW_VERSION" == *-hal ]] \
+  || error "kernelrelease is $NEW_VERSION, expected a -hal suffix (stale auto.conf?)"
 info "New kernel version: $NEW_VERSION"
 
 # Package version drops the -hal localversion, matching how linux-bin
 # carries "7.1.10" while its payload files say 7.1.10-gen.
 PKGVER="${NEW_VERSION%-hal}"
-if [[ "$PKGVER" == "$NEW_VERSION" ]]; then
-  warn "kernelrelease $NEW_VERSION does not end in -hal; using it as package version as-is."
-fi
 
 step "Compiling kernel (using $JOBS jobs)"
 START_TIME=$SECONDS
@@ -483,22 +491,29 @@ rm -f "$INITRAMFS_TMP"
 # Only generators that accept an explicit output path qualify: the construct
 # must contain the initramfs, so update-initramfs/kernel-install (which own
 # their own live /boot names) and "copy the current one" are not options.
+# Exit code is not the success signal: mkinitcpio on this system exits 1 on
+# hook warnings (autodetect, consolefont) while still writing a usable image,
+# same as it does for the running kernel. The image itself is the signal.
 INITRAMFS_MADE=false
 if command -v mkinitcpio &>/dev/null; then
   # -r points mkinitcpio at the staging tree: the new kernel's modules live
   # there, not under the live /lib/modules this build never touches.
-  mkinitcpio -r "$STAGE" -k "$NEW_VERSION" -g "$INITRAMFS_TMP" \
-    && INITRAMFS_MADE=true
+  # vmlinuz goes beside the modules too, that is where mkinitcpio looks for
+  # the kernel image of -k's version.
+  cp -f "$STAGE/boot/vmlinuz-$NEW_VERSION" "$STAGE/lib/modules/$NEW_VERSION/vmlinuz" 2>/dev/null || true
+  mkinitcpio -r "$STAGE" -k "$NEW_VERSION" -g "$INITRAMFS_TMP" || true
+  rm -f "$STAGE/lib/modules/$NEW_VERSION/vmlinuz"
+  [[ -s "$INITRAMFS_TMP" ]] && INITRAMFS_MADE=true
 elif command -v dracut &>/dev/null; then
-  dracut --force "$INITRAMFS_TMP" "$NEW_VERSION" \
-    && INITRAMFS_MADE=true
+  dracut --force "$INITRAMFS_TMP" "$NEW_VERSION" || true
+  [[ -s "$INITRAMFS_TMP" ]] && INITRAMFS_MADE=true
 elif [[ -d /tmp/initramfs_extract ]]; then
   info "Rebuilding initramfs from /tmp/initramfs_extract..."
   ( cd /tmp/initramfs_extract && find . | cpio -o -H newc | gzip ) > "$INITRAMFS_TMP" \
     && INITRAMFS_MADE=true
 fi
 
-if $INITRAMFS_MADE && [[ -e "$INITRAMFS_TMP" ]]; then
+if $INITRAMFS_MADE && [[ -s "$INITRAMFS_TMP" ]]; then
   mv -f "$INITRAMFS_TMP" "$INITRAMFS_DEST" \
     || error "Could not install $INITRAMFS_DEST"
 else
