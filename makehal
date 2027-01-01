@@ -311,9 +311,12 @@ scripts/config --set-str CONFIG_LOCALVERSION "-hal" 2>/dev/null || true
 # Ensure critical filesystems are built-in
 scripts/config --enable CONFIG_BTRFS_FS 2>/dev/null || true
 scripts/config --enable CONFIG_OVERLAY_FS 2>/dev/null || true
-# GPU display drivers built-in so every TTY renders on every connected
-# display from the earliest boot stage (matches amdgpu/i915 above)
-scripts/config --enable CONFIG_DRM_NOUVEAU 2>/dev/null || true
+# GPU display drivers as modules: udev loads them after switch_root with
+# firmware from /usr/lib/firmware, which is how the working gen kernel
+# gets its /dev/dri; the early console stays on EFI FB. khalconf sets
+# AMDGPU/I915/NOUVEAU/XE to =m, this keeps nouveau enabled even if
+# khalconf drifts back to =y for it.
+scripts/config --module CONFIG_DRM_NOUVEAU 2>/dev/null || true
 
 # ThinkPad and Lenovo platform support: ACPI hotkeys, video output keys,
 # firmware hotkey poll, LMI, IdeaPad laptop extras and WMI hotkey utils.
@@ -427,9 +430,12 @@ success "khalconf updated ($(wc -l < "$KHALCONF") lines)"
 
 # Pick up the final version string. setlocalversion reads CONFIG_LOCALVERSION
 # from include/config/auto.conf, which can lag .config after scripts/config
-# edits (the phony kernelrelease target has no auto.conf prerequisite), so
-# force a sync first or the previous localversion leaks through.
-make olddefconfig >/dev/null 2>&1 || error "Config sync failed before reading kernelrelease."
+# edits (the phony kernelrelease target has no auto.conf prerequisite).
+# olddefconfig does NOT rewrite auto.conf on this kbuild (observed: its
+# mtime stayed put while it still carried the previous -gen suffix), so
+# sync the explicit target instead -- that regenerates it and kernelrelease
+# then reports the -hal suffix.
+make include/config/auto.conf >/dev/null 2>&1 || error "Config sync failed before reading kernelrelease."
 NEW_VERSION=$(make -s kernelrelease 2>/dev/null)
 [[ "$NEW_VERSION" == *-hal ]] \
   || error "kernelrelease is $NEW_VERSION, expected a -hal suffix (stale auto.conf?)"
@@ -454,7 +460,16 @@ STAGE_HEADERS="$(mktemp -d "$BUILD_DIR/lynucks-headers-XXXXXX")"
 cleanup_stages() {
   rm -rf "$STAGE" "$STAGE_HEADERS" 2>/dev/null || true
 }
-trap cleanup_stages EXIT
+# One EXIT trap for everything the build borrows from the live system:
+# the stage trees, the /lib/modules symlink mkinitcpio needs, and the
+# temporary /usr/bin/ash. Bash keeps only the last trap registered, so
+# these cannot be set up separately further down without dropping this
+# one. Guards default the unset case for early exits (set -u).
+cleanup_all() {
+  rm -f "${LIVE_MODULES:-}" 2>/dev/null || true
+  cleanup_stages
+}
+trap cleanup_all EXIT
 
 step "Staging modules"
 make modules_install INSTALL_MOD_PATH="$STAGE" 2>&1 | tee -a "$LOG_FILE" \
@@ -488,42 +503,137 @@ INITRAMFS_DEST="$STAGE/boot/initramfs-${NEW_VERSION}.img"
 INITRAMFS_TMP="$STAGE/boot/.initramfs-${NEW_VERSION}.tmp.img"
 rm -f "$INITRAMFS_TMP"
 
-# Only generators that accept an explicit output path qualify: the construct
-# must contain the initramfs, so update-initramfs/kernel-install (which own
-# their own live /boot names) and "copy the current one" are not options.
-# Exit code is not the success signal: mkinitcpio on this system exits 1 on
-# hook warnings (autodetect, consolefont) while still writing a usable image,
-# same as it does for the running kernel. The image itself is the signal.
-INITRAMFS_MADE=false
+# vmlinuz beside the modules is where mkinitcpio -k looks for the kernel
+# image of that version; it becomes visible through the live symlink set
+# up below and is removed again right after generation.
+cp -f "$STAGE/boot/vmlinuz-$NEW_VERSION" "$STAGE/lib/modules/$NEW_VERSION/vmlinuz" 2>/dev/null || true
+
+# Exit code is not the success signal: mkinitcpio on this system exits 1
+# on hook warnings (autodetect, consolefont) while still writing a usable
+# image, same as it does for the running kernel. The image content is the
+# signal (gate below).
+#
+# Do NOT pass -r "$STAGE" (what earlier revisions did): pointing
+# mkinitcpio at the skeleton staging tree makes add_binary and the hook
+# dependency walkers resolve inside it, and they silently emit a
+# 10-entry corpse with no init, no libc and no udevd. The old size-only
+# check accepted that and the kernel panicked with "No working init
+# found". Instead the staged modules are exposed under their final name
+# in the live tree and mkinitcpio runs with the normal root, which is
+# exactly how the image the running gen kernel boots (270 entries) is
+# produced. The former -I force-include list and the usrmerge symlink
+# rewrite were workarounds for the -r behaviour and are gone with it.
+# The ash/busybox/libc chain lands through install/base: it runs
+# /usr/lib/initcpio/busybox --list (restored by the mkinitcpio-busybox
+# construct) to create the applet symlinks, and /usr/bin/ash from that
+# chain is the interpreter the udev/keymap hook scripts declare.
+LIVE_MODULES="/lib/modules/$NEW_VERSION"
+if [[ -L "$LIVE_MODULES" ]]; then
+  # Stale symlink from an interrupted run.
+  rm -f "$LIVE_MODULES"
+elif [[ -e "$LIVE_MODULES" ]]; then
+  # Real tree from a previous zeta provide of this construct. Park it so
+  # the build can expose the staged modules under the final name; the next
+  # provide reinstalls a fresh copy.
+  mv "$LIVE_MODULES" "$LIVE_MODULES.parked" \
+    || error "Could not park $LIVE_MODULES (previous provide's modules?)."
+fi
+ln -s "$STAGE/lib/modules/$NEW_VERSION" "$LIVE_MODULES"
+
 if command -v mkinitcpio &>/dev/null; then
-  # -r points mkinitcpio at the staging tree: the new kernel's modules live
-  # there, not under the live /lib/modules this build never touches.
-  # vmlinuz goes beside the modules too, that is where mkinitcpio looks for
-  # the kernel image of -k's version.
-  cp -f "$STAGE/boot/vmlinuz-$NEW_VERSION" "$STAGE/lib/modules/$NEW_VERSION/vmlinuz" 2>/dev/null || true
-  mkinitcpio -r "$STAGE" -k "$NEW_VERSION" -g "$INITRAMFS_TMP" || true
-  rm -f "$STAGE/lib/modules/$NEW_VERSION/vmlinuz"
-  [[ -s "$INITRAMFS_TMP" ]] && INITRAMFS_MADE=true
+  # -I force-adds files this mkinitcpio's dep walker never lands, or
+  # lands wrong when it runs against the live root (no -r):
+  # - libc: walker regex matches the ldd line for /usr/lib/libc.so.6
+  #   yet the file never appears; without it busybox cannot exec and
+  #   the kernel panics with "No working init found". Point at the
+  #   real file under /usr/lib64: /usr/lib/libc.so.6 is a symlink
+  #   into lib64, and following that symlink stages a self-referential
+  #   link instead of the library.
+  # - udevadm backends: /usr/bin/udevadm is Haliade's wrapper script
+  #   and /usr/lib/systemd/systemd-udevd symlinks to it. add_binary
+  #   copies those as-is; the wrapper's real ELFs
+  #   (/usr/lib/systemd/udevadm, /usr/libexec/eudev/udevadm) are never
+  #   pulled, so the udev early hook fails with "not found" and
+  #   trigger/settle die with "no udevadm implementation found".
+  #   eudev's udevadm also needs libcrypt.so.1 (libxcrypt), libm and
+  #   libcrypto; the walker does not land them either, and without
+  #   them the CLI dies with "error while loading shared libraries".
+  # - blkid and switch_root: /usr/bin/* -> ../sbin/*. Without -I the
+  #   image got self-referential /usr/sbin/{blkid,switch_root} links;
+  #   resolve_device failed with ELOOP and switch_root died with
+  #   "Too many levels of symbolic links" after root mounted.
+  mkinitcpio -k "$NEW_VERSION" \
+    -I /usr/lib64/libc.so.6 \
+    -I /usr/lib/systemd/udevadm \
+    -I /usr/libexec/eudev/udevadm \
+    -I /usr/lib/libcrypt.so.1 \
+    -I /usr/lib64/libxcrypt.so \
+    -I /usr/lib/libm.so.6 \
+    -I /usr/lib64/libm.so.6 \
+    -I /usr/lib/libcrypto.so.3 \
+    -I /usr/sbin/blkid \
+    -I /usr/sbin/switch_root \
+    -g "$INITRAMFS_TMP" || true
 elif command -v dracut &>/dev/null; then
   dracut --force "$INITRAMFS_TMP" "$NEW_VERSION" || true
-  [[ -s "$INITRAMFS_TMP" ]] && INITRAMFS_MADE=true
 elif [[ -d /tmp/initramfs_extract ]]; then
   info "Rebuilding initramfs from /tmp/initramfs_extract..."
-  ( cd /tmp/initramfs_extract && find . | cpio -o -H newc | gzip ) > "$INITRAMFS_TMP" \
-    && INITRAMFS_MADE=true
+  ( cd /tmp/initramfs_extract && find . | cpio -o -H newc | gzip ) > "$INITRAMFS_TMP" || true
 fi
+rm -f "$LIVE_MODULES"
+rm -f "$STAGE/lib/modules/$NEW_VERSION/vmlinuz"
 
-if $INITRAMFS_MADE && [[ -s "$INITRAMFS_TMP" ]]; then
-  mv -f "$INITRAMFS_TMP" "$INITRAMFS_DEST" \
-    || error "Could not install $INITRAMFS_DEST"
-else
+INITRAMFS_MADE=false
+[[ -s "$INITRAMFS_TMP" ]] && INITRAMFS_MADE=true
+
+if ! $INITRAMFS_MADE || [[ ! -s "$INITRAMFS_TMP" ]]; then
   rm -f "$INITRAMFS_TMP"
   error "No initramfs produced for $NEW_VERSION. The construct must contain one: install mkinitcpio (or dracut) and retry."
 fi
 
-[[ -s "$INITRAMFS_DEST" ]] \
-  || error "$INITRAMFS_DEST is empty: no usable initramfs was produced."
-success "Initramfs staged at $INITRAMFS_DEST"
+# Content gate: a non-empty file proves nothing, the hollow skeleton that
+# used to ship passed an -s check and panicked on first boot. Require the
+# pieces early boot actually needs; the entry floor is calibrated against
+# the known-good gen image (270 entries, floor set to 200).
+_gcheck="$(mktemp -d "${TMPDIR:-/tmp}/imgcheck.XXXXXX")"
+_missing=""
+_entries=0
+if zstd -dc "$INITRAMFS_TMP" 2>/dev/null | (cd "$_gcheck" && cpio -id --quiet) \
+   || gzip -dc "$INITRAMFS_TMP" 2>/dev/null | (cd "$_gcheck" && cpio -id --quiet) \
+   || (cd "$_gcheck" && cpio -id --quiet < "$INITRAMFS_TMP"); then
+  _entries=$(find "$_gcheck" | wc -l)
+  [[ -e "$_gcheck/init" ]] || _missing=" init"
+  ls "$_gcheck"/usr/lib/libc.so.6 "$_gcheck"/lib/libc.so.6 "$_gcheck"/lib64/libc.so.6 "$_gcheck"/usr/lib64/libc.so.6 >/dev/null 2>&1 || _missing="$_missing libc"
+  # udevd: name match is not enough. Haliade's /usr/bin/udevadm is a
+  # wrapper; require a real backend ELF or the hook dies at boot.
+  find "$_gcheck" \( -name "systemd-udevd" -o -name udevadm \) -print -quit | grep -q . || _missing="$_missing udevd"
+  find "$_gcheck" -type f \( -path "*/lib/systemd/udevadm" -o -path "*/libexec/eudev/udevadm" \) -print -quit | grep -q . || _missing="$_missing udevadm-backend"
+  # eudev udevadm's dynamic deps (walker often misses these). The
+  # /usr/lib/libcrypt.so.1 and libm.so.6 entries are absolute symlinks
+  # into /usr/lib64; require the targets too or dlopen dies with ELOOP.
+  ls "$_gcheck"/usr/lib/libcrypt.so.1 "$_gcheck"/lib/libcrypt.so.1 >/dev/null 2>&1 || _missing="$_missing libcrypt.so.1"
+  ls "$_gcheck"/usr/lib64/libxcrypt.so "$_gcheck"/lib64/libxcrypt.so >/dev/null 2>&1 || _missing="$_missing libxcrypt"
+  ls "$_gcheck"/usr/lib/libm.so.6 "$_gcheck"/lib/libm.so.6 >/dev/null 2>&1 || _missing="$_missing libm"
+  ls "$_gcheck"/usr/lib64/libm.so.6 "$_gcheck"/lib64/libm.so.6 >/dev/null 2>&1 || _missing="$_missing libm-real"
+  ls "$_gcheck"/usr/lib/libcrypto.so.3 "$_gcheck"/lib/libcrypto.so.3 >/dev/null 2>&1 || _missing="$_missing libcrypto"
+  # blkid/switch_root must be regular files: self-referential symlinks
+  # match find -name but die at runtime with ELOOP.
+  find "$_gcheck" -type f -name blkid -print -quit | grep -q . || _missing="$_missing blkid"
+  find "$_gcheck" -type f -name switch_root -print -quit | grep -q . || _missing="$_missing switch_root"
+  find "$_gcheck" -name busybox -print -quit | grep -q . || _missing="$_missing busybox"
+  find "$_gcheck" -name ash -print -quit | grep -q . || _missing="$_missing ash"
+  { [[ -d "$_gcheck/lib/modules/$NEW_VERSION" ]] || [[ -d "$_gcheck/usr/lib/modules/$NEW_VERSION" ]]; } || _missing="$_missing modules/$NEW_VERSION"
+else
+  _missing=" unpackable"
+fi
+rm -rf "$_gcheck"
+if [[ -n "$_missing" ]] || (( _entries < 200 )); then
+  error "initramfs content check failed: $_entries entries (floor 200), missing:${_missing:- none} -- refusing to package an unbootable image."
+fi
+
+mv -f "$INITRAMFS_TMP" "$INITRAMFS_DEST" \
+  || error "Could not install $INITRAMFS_DEST"
+success "Initramfs staged at $INITRAMFS_DEST ($_entries entries)"
 
 step "Staging construct hook"
 HOOKS_DIR="$STAGE/usr/share/zeta/hooks"
@@ -539,7 +649,7 @@ return {
              description = "point Limine at the freshly provided Lynucks kernel" },
 }
 HOOK
-chmod 644 "$HOOKS_DIR/lynucks-hal-boot.hook"
+chmod 600 "$HOOKS_DIR/lynucks-hal-boot.hook"
 success "Hook staged: usr/share/zeta/hooks/lynucks-hal-boot.hook"
 
 step "Staging headers tree"
