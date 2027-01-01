@@ -1,0 +1,4 @@
+# Headers payloads exceed GitHub's 100 MB per-file limit (they ship as
+# Release assets, see the publish notes makehal prints). The kernel payload
+# stays under the cap and belongs in the repo.
+packages/lynucks-hal-headers/*.tar.gz
